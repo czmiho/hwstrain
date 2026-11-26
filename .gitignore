@@ -1,0 +1,10 @@
+/build/
+/dist/
+/hwstrain
+/hwstrain-static
+# reports written by test runs
+/hwstrain-*.html
+/hwstrain-*.json
+*_summary.csv
+*_timeseries.csv
+*_errors.csv

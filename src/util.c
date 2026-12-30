@@ -4,12 +4,14 @@
 #define _GNU_SOURCE
 #include "util.h"
 #include <math.h>
-#include <pthread.h>
 #include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <time.h>
+#include <unistd.h>
 
 double now(void)
 {
@@ -31,6 +33,21 @@ void *big_alloc(size_t n)
     }
     if (al > 64) madvise(p, sz, MADV_HUGEPAGE);
     return p;
+}
+
+void start_thread(pthread_t *th, void *(*fn)(void *), void *arg)
+{
+    int e = pthread_create(th, NULL, fn, arg);
+    if (e) {
+        fprintf(stderr, "\ncannot create a thread: %s (check the process / thread limits)\n", strerror(e));
+        exit(4);
+    }
+}
+
+void interleave_numa(void *p, size_t n)
+{
+    unsigned long nodes = ~0ul;   /* the kernel ignores nodes without memory */
+    syscall(SYS_mbind, p, n, 3 /* MPOL_INTERLEAVE */, &nodes, 8 * sizeof nodes + 1, 0);
 }
 
 void pin_self(int cpu)
@@ -79,23 +96,28 @@ size_t parse_size(const char *s, uint64_t avail)
 {
     char *e;
     double v = strtod(s, &e);
-    if (e == s || v < 0) return 0;
+    if (e == s) return 0;
     switch (*e) {
-    case 'k': case 'K': v *= 1024; break;
-    case 'm': case 'M': v *= 1048576; break;
-    case 'g': case 'G': v *= 1073741824.0; break;
-    case '%': v = v / 100.0 * (double)avail; break;
+    case 'k': case 'K': v *= 1024; e++; break;
+    case 'm': case 'M': v *= 1048576; e++; break;
+    case 'g': case 'G': v *= 1073741824.0; e++; break;
+    case 't': case 'T': v *= 1099511627776.0; e++; break;
+    case '%': v = v / 100.0 * (double)avail; e++; break;
     }
-    return (size_t)v;
+    return !*e && v >= 1 && v < 1e18 ? (size_t)v : 0;
 }
 
 double parse_time(const char *s)
 {
     char *e;
     double v = strtod(s, &e);
-    if (*e == 'm') v *= 60;
-    else if (*e == 'h') v *= 3600;
-    return v;
+    if (e == s) return -1;
+    switch (*e) {
+    case 's': case 'S': e++; break;
+    case 'm': case 'M': v *= 60; e++; break;
+    case 'h': case 'H': v *= 3600; e++; break;
+    }
+    return !*e && v > 0 && v < 1e9 ? v : -1;
 }
 
 void fmt_size(size_t v, char *o, size_t n)

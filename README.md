@@ -38,7 +38,7 @@ sustained load, typically **far beyond any normal workload**. Running it on inad
 - **Memory.** DIMMs without heat spreaders or with tight overclocks can overheat under the
   memory tests.
 
-hwstrain aborts when the CPU reaches `--max-temp` (95 °C by default), but it **cannot see every
+hwstrain aborts when the CPU reaches `--max-temp` (100 °C by default), but it **cannot see every
 component** (VRMs, PSU, chipset) and cannot protect against a failing cooler or power supply.
 **Watch your system during the first run.** The software is provided **without any
 warranty**; see [LICENSE](LICENSE). You use it at your own risk.
@@ -162,11 +162,11 @@ mode only and ignores the working set.
 | `--test LIST` | `fpu,int,fabric,mem` | tests to run |
 | `--mode LIST` | `st,mt` | `st` = one thread rotating over all cores (fabric: one core pair), `mt` = all logical CPUs |
 | `--isa LIST` | `all` | `sse`, `avx2`, `avx512`; unsupported ones are skipped |
-| `--ws LIST` | `l2,ram` | working set per thread: `l1`, `l2`, `l3`, `ram` (derived from the detected caches) or a size such as `64K`, `8M` |
+| `--ws LIST` | `l2,ram` | working set per thread: `l1`, `l2`, `l3`, `ram` (derived from the detected caches) or a size such as `64K`, `8M` (refused if all threads together would not fit in free RAM) |
 | `--duration T` | `30m` | **total** run time, split evenly across the steps; e.g. `90s`, `45m`, `2h` |
 | `--step-duration T` | | fixed time per step instead of `--duration` |
 | `--cycle T` | step / cores | single-thread mode: time per core (or core pair); by default every core is visited once per step |
-| `--threads N` | all CPUs | limit the threads in `mt` mode |
+| `--threads N` | all CPUs | limit the threads in `mt` mode (`fabric` uses pairs, so an odd N is rounded down, at least 2) |
 | `--mem-size SIZE` | max(16 × L3, 2G) | total size of the `mem` test, e.g. `8G` or `25%` of free memory; capped at 50 % of free memory |
 | `--mem-threads N` | calibrated | `fpu mt ram`: N threads stream from RAM, the rest compute in L2 |
 | `--no-calibrate` | | skip calibration; `fpu mt ram` then uses all threads for memory |
@@ -176,7 +176,7 @@ mode only and ignores the working set.
 
 | option | default | meaning |
 |---|---|---|
-| `--max-temp C` | `95` | abort when the CPU temperature (Tctl / package) reaches C |
+| `--max-temp C` | `100` | abort when the CPU temperature (Tctl / package) reaches C |
 | `--watchdog T` | `10s` | report a hang when a thread makes no progress for T of its own CPU time |
 | `--stop-on-error` | | stop at the first error |
 | `--inject N` | | fault injection: corrupt every N-th work unit of thread 0 to demonstrate detection |
@@ -199,7 +199,7 @@ mode only and ignores the working set.
 | 1 | computation or data errors detected: the system is **not** stable |
 | 2 | hardware errors reported by the kernel (machine check, ECC) |
 | 3 | aborted at the temperature limit |
-| 4 | invalid usage or setup error |
+| 4 | invalid usage, setup error, or nothing could be verified (no step can run, or a step was too short) |
 | 130 | interrupted (Ctrl+C / SIGTERM) |
 
 ## How it works

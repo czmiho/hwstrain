@@ -13,6 +13,7 @@
 #define _GNU_SOURCE
 #include "workers.h"
 #include <math.h>
+#include <poll.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,7 +25,7 @@
 const char *const test_name[T_N] = { "fpu", "int", "fabric", "mem" };
 const char *const mode_name[2] = { "st", "mt" };
 
-options_t opt = { .duration = 1800, .max_temp = 95, .watchdog = 10, .report_dir = ".",
+options_t opt = { .duration = 1800, .max_temp = 100, .watchdog = 10, .report_dir = ".",
                   .tests = "fpu,int,fabric,mem", .modes = "st,mt", .isas = "all", .wss = "l2,ram" };
 sysinfo_t SI;
 volatile sig_atomic_t g_sigint;
@@ -39,7 +40,7 @@ int g_nsmp;
 calrec_t g_cal[ISA_N];
 int g_ncal;
 
-atomic_int g_stop;
+atomic_int g_stop, g_go, g_abort;
 atomic_uint g_step_gen;
 double g_t0_step;
 int g_prio;
@@ -83,6 +84,14 @@ void engine_init(void)
     workers_init();
 }
 
+/* A terminal paused with Ctrl+S or a full pipe must not block the main thread
+ * while the load is running: it watches the temperature and the time. */
+int can_print(void)
+{
+    struct pollfd p = { .fd = 1, .events = POLLOUT };
+    return poll(&p, 1, 0) > 0 && p.revents == POLLOUT;   /* POLLERR: the reader is gone */
+}
+
 /* Store an error for the report and print it (at most 30 lines per step). */
 void log_error(const char *kind, int cpu, const char *fmt, ...)
 {
@@ -104,6 +113,7 @@ void log_error(const char *kind, int cpu, const char *fmt, ...)
     }
     const char *cr = g_tty ? "\r\033[K" : "";   /* overwrite the status line */
     double rel = t - (g_t0_step > 0 ? g_t0_step : g_run_t0);   /* step time, or run time outside a step */
+    if (!can_print()) { pthread_mutex_unlock(&g_log_lock); return; }
     if (g_printed < 30) printf("%s  !! [%6.1fs] %s\n", cr, rel, msg);
     else if (g_printed == 30) printf("%s  !! further errors in this step are counted but not printed\n", cr);
     g_printed++;
@@ -115,6 +125,22 @@ void hw_error_cb(const char *msg)
 {
     atomic_fetch_add(&g_hw_total, 1);
     log_error("HW", -1, "HW   %s", msg);
+    if (opt.stop_on_error) atomic_store(&g_stop, 1);
+}
+
+int over_temperature(double tcpu)
+{
+    if (isnan(tcpu) || tcpu < opt.max_temp) return 0;
+    log_error("TEMP", -1, "temperature %.1fC >= limit %.1fC - aborting", tcpu, opt.max_temp);
+    return 1;
+}
+
+const char *step_result(const result_t *r)
+{
+    if (r->aborted == AB_SKIPPED) return "SKIPPED";
+    if (r->errors || r->hw_errors) return "FAIL";
+    if (r->aborted == AB_NOTHING) return "INCOMPLETE";
+    return r->aborted ? "ABORTED" : "PASS";
 }
 
 /* ---------------------------------------------------------------- sizes and CPU placement */
@@ -123,21 +149,21 @@ void hw_error_cb(const char *msg)
  * to the per-thread copies, so stay well below the available memory. */
 size_t ram_total(int mode)
 {
-    size_t l3tot = SI.l3 * (size_t)(SI.nl3 ? SI.nl3 : 1);
-    size_t tot = mode == M_ST ? 4 * l3tot : 16 * l3tot;
+    size_t tot = mode == M_ST ? 4 * SI.l3_total : 16 * SI.l3_total;
     size_t min = mode == M_ST ? (256u << 20) : (2048u << 20);
     if (tot < min) tot = min;
     if (SI.mem_avail && tot > SI.mem_avail / 4) tot = SI.mem_avail / 4;
     return tot;
 }
 
-/* Working set per thread for a preset or explicit size, rounded to 4 KiB. */
+/* Working set per thread for a preset or explicit size, rounded to 4 KiB.
+ * "l3" follows the smallest L3 domain (they differ on X3D CPUs with two CCDs). */
 size_t resolve_ws(const char *tok, int mode, int nthreads)
 {
     size_t v;
     if (!strcmp(tok, "l1")) v = SI.l1d / 2;
     else if (!strcmp(tok, "l2")) v = mode == M_ST ? SI.l2 / 2 : SI.l2 / SI.l2_share / 2;
-    else if (!strcmp(tok, "l3")) v = mode == M_ST ? SI.l3 * 3 / 4 : SI.l3 / SI.l3_share * 3 / 4;
+    else if (!strcmp(tok, "l3")) v = mode == M_ST ? SI.l3_min * 3 / 4 : SI.l3_min / SI.l3_share * 3 / 4;
     else if (!strcmp(tok, "ram")) v = ram_total(mode) / (size_t)nthreads;
     else v = parse_size(tok, SI.mem_avail);
     v &= ~(size_t)4095;
@@ -226,13 +252,32 @@ typedef struct {
     const void *buf;
     size_t n, steps;
     uint64_t mask;
+    atomic_int done;     /* 1 = finished, 2 = crashed */
+    atomic_uint slices;  /* progress */
 } gold_job_t;
 
 static void *gold_thread(void *a)
 {
     gold_job_t *j = a;
-    if (j->test == T_FPU) fpu_ref(j->isa, j->st, j->buf, j->n, 0, j->steps, -1, 0, 0);
-    else int_ref(j->isa, j->st, j->buf, j->n, 0, j->steps, j->mask, -1, 0, 0);
+    void *alt = altstack_on();
+    sigjmp_buf jb;
+    t_jmp = &jb;
+    if (sigsetjmp(jb, 0)) {   /* an unstable CPU may crash even here */
+        altstack_off(alt);
+        atomic_store(&j->done, 2);
+        return NULL;
+    }
+    size_t L = (size_t)isa_lanes[j->isa], slice = WU_SLICE / L, pos = 0;
+    for (size_t left = j->steps; left && !atomic_load(&g_abort);) {
+        size_t k = left < slice ? left : slice;
+        if (j->test == T_FPU) fpu_ref(j->isa, j->st, j->buf, j->n, pos, k, -1, 0, 0);
+        else int_ref(j->isa, j->st, j->buf, j->n, pos, k, j->mask, -1, 0, 0);
+        pos = (pos + k * L) % j->n;
+        left -= k;
+        atomic_fetch_add(&j->slices, 1);
+    }
+    altstack_off(alt);
+    atomic_store(&j->done, 1);
     return NULL;
 }
 
@@ -240,31 +285,77 @@ typedef struct {
     void *master, *init, *golden;
     size_t n, steps;
     uint64_t mask;
+    int hung;            /* an abandoned reference thread still uses the data */
 } kdata_t;
+
+static void add_sample(const sample_t *s);
+
+/* Outside of run_loop (preparation, stopping): react to Ctrl+C and, once per
+ * second, to the temperature limit and hardware errors. Returns 1 if the
+ * current work is to be dropped. */
+static int emergency(result_t *r)
+{
+    static double last;
+    if (g_sigint && !r->aborted) r->aborted = AB_SIGNAL;
+    double t = now();
+    if (!r->aborted && t - last >= 1) {
+        last = t;
+        mon_poll_errors();
+        double temp = mon_cpu_temp();
+        if (over_temperature(temp)) {
+            r->tmax = temp;
+            r->aborted = AB_TEMP;
+            sample_t smp = { .t = t - g_run_t0, .step = g_cur_step, .tcpu = temp, .tccd = NAN, .tdimm = NAN, .fav = NAN,
+                             .fmax = NAN, .pkg_w = NAN, .core_w = NAN, .rate = NAN, .mem_rate = NAN,
+                             .errors = atomic_load(&g_err_total), .hw_errors = atomic_load(&g_hw_total) };
+            add_sample(&smp);   /* show the reason in the charts */
+        }
+    }
+    if (r->aborted || (opt.stop_on_error && atomic_load(&g_err_total) + atomic_load(&g_hw_total))) atomic_store(&g_abort, 1);
+    return atomic_load(&g_abort);
+}
+
+static void nap(void)
+{
+    struct timespec ts = { 0, 2000000 };
+    nanosleep(&ts, NULL);
+}
+
+/* Input word i as raw bits. */
+static uint64_t master_word(int test, size_t i)
+{
+    if (test == T_INT) return splitmix64(i ^ 0x1A7ull << 44);
+    double d = 2 - 2 * CHAOS_E + CHAOS_E * u01(splitmix64(i ^ 0x5157ull << 40));
+    uint64_t v;
+    memcpy(&v, &d, 8);
+    return v;
+}
 
 /* Input buffer, NSEED start states and their golden final states for a
  * fpu/int step. Every golden result is computed twice in parallel by the C
- * reference; returns -1 if the two runs disagree (the machine is unstable
- * even under this light load). */
-static int kern_prepare(int test, int isa, size_t n, kdata_t *k)
+ * reference. Returns NULL, or what went wrong: the machine is unstable even
+ * under this light load. When aborted the golden results are unusable. */
+static const char *kern_prepare(result_t *r, int test, int isa, size_t n, kdata_t *k)
 {
     int L = isa_lanes[isa];
     int SL = test == T_FPU ? fpu_state_len(isa) : int_state_len(isa);
+    const size_t piece = 1u << 20;
     k->n = n;
-    k->master = big_alloc(n * 8);
+    uint64_t *m = k->master = big_alloc(n * 8);
     uint64_t *in = calloc((size_t)NSEED * SL, 8);   /* fpu checksums start at 0 */
     k->init = in;
+    for (size_t i = 0; i < n; i++) {
+        if (i % piece == 0 && emergency(r)) return NULL;
+        m[i] = master_word(test, i);
+    }
     if (test == T_FPU) {
-        double *m = k->master, *x = (double *)in;
-        for (size_t i = 0; i < n; i++) m[i] = 2 - 2 * CHAOS_E + CHAOS_E * u01(splitmix64(i ^ 0x5157ull << 40));
+        double *x = (double *)in;
         for (int s = 0; s < NSEED; s++)
             for (int l = 0; l < L; l++)
                 x[s * SL + l] = -(2 - CHAOS_E) + 2 * (2 - CHAOS_E) * u01(splitmix64(((uint64_t)s << 32) + l + 12345));
-        k->steps = WU_LANEFMA / (2ull * L);
+        k->steps = WU_FPU / L;
         k->mask = 0;
     } else {
-        uint64_t *m = k->master;
-        for (size_t i = 0; i < n; i++) m[i] = splitmix64(i ^ 0x1A7ull << 44);
         for (int s = 0; s < NSEED; s++)
             for (int l = 0; l <= L; l++) in[s * SL + l] = splitmix64(((uint64_t)s << 40) + l + 999);
         k->steps = WU_INT / L;
@@ -272,22 +363,55 @@ static int kern_prepare(int test, int isa, size_t n, kdata_t *k)
         while (p2 * 2 <= n) p2 *= 2;
         k->mask = p2 - 1;
     }
+    if (k->steps < n / L) k->steps = n / L;   /* every WU covers the whole buffer */
 
     uint64_t *g = malloc((size_t)2 * NSEED * SL * 8);
+    k->golden = g;
     pthread_t th[2 * NSEED];
-    gold_job_t jobs[2 * NSEED];
+    gold_job_t *jobs = calloc(2 * NSEED, sizeof *jobs);
+    const char *err = NULL;
     for (int j = 0; j < 2 * NSEED; j++) {
         memcpy(g + (size_t)j * SL, in + (size_t)(j % NSEED) * SL, (size_t)SL * 8);
-        jobs[j] = (gold_job_t){ test, isa, g + (size_t)j * SL, k->master, n, k->steps, k->mask };
-        pthread_create(&th[j], NULL, gold_thread, &jobs[j]);
+        jobs[j] = (gold_job_t){ test, isa, g + (size_t)j * SL, k->master, n, k->steps, k->mask, 0, 0 };
+        start_thread(&th[j], gold_thread, &jobs[j]);
     }
-    for (int j = 0; j < 2 * NSEED; j++) pthread_join(th[j], NULL);
-    k->golden = g;
-    return memcmp(g, g + (size_t)NSEED * SL, (size_t)NSEED * SL * 8) ? -1 : 0;
+    for (int j = 0; j < 2 * NSEED; j++) {
+        unsigned seen = 0;
+        double change = now();
+        while (!atomic_load(&jobs[j].done)) {
+            emergency(r);
+            nap();
+            if (atomic_load(&jobs[j].slices) != seen) {
+                seen = atomic_load(&jobs[j].slices);
+                change = now();
+            } else if (now() - change > 60) {   /* a slice takes well under a second */
+                k->hung = 1;                    /* its data must stay allocated */
+                break;
+            }
+        }
+        if (!atomic_load(&jobs[j].done)) {
+            pthread_detach(th[j]);
+            err = "a thread computing the C reference is stuck";
+        } else {
+            pthread_join(th[j], NULL);
+            if (atomic_load(&jobs[j].done) == 2) err = "a thread computing the C reference crashed";
+        }
+    }
+    if (!k->hung) free(jobs);
+    if (err || atomic_load(&g_abort)) return err;
+    if (memcmp(g, g + (size_t)NSEED * SL, (size_t)NSEED * SL * 8))
+        return "the C reference computed two different results for the same input";
+    /* everything is derived from this buffer, so a flipped bit in it would go unnoticed */
+    for (size_t i = 0; i < n; i++) {
+        if (i % piece == 0 && emergency(r)) return NULL;
+        if (m[i] != master_word(test, i)) return "the input buffer changed in memory";
+    }
+    return NULL;
 }
 
 static void kdata_free(kdata_t *k)
 {
+    if (k->hung) return;
     free(k->master);
     free(k->init);
     free(k->golden);
@@ -300,6 +424,7 @@ typedef struct {
     result_t *r;
     int no, total;
     int nw, np, nmem, cyc_n;        /* workers, fabric pairs, memory threads, ST rotation positions */
+    int covered;                    /* ST rotation positions actually visited */
     size_t ws, ws_cpu;
     double cycle, sub_dur;          /* ST seconds per core; mem subtest duration */
     worker_t *w;
@@ -328,7 +453,7 @@ static int plan_threads(step_ctx_t *c)
         if (c->np == 0) return -1;
         c->cyc_n = c->np;
         if (s->mode == M_ST) c->np = 1;
-        else if (opt.threads > 0 && (opt.threads + 1) / 2 < c->np) c->np = (opt.threads + 1) / 2;
+        else if (opt.threads > 0 && opt.threads / 2 < c->np) c->np = opt.threads > 1 ? opt.threads / 2 : 1;
         c->nw = 2 * c->np;
     } else {
         c->nw = s->mode == M_ST ? 1 : SI.ncpu;
@@ -339,7 +464,7 @@ static int plan_threads(step_ctx_t *c)
     /* fpu on "ram" in MT mode: the calibrated number of threads streams from
      * memory, all others run the FPU kernel in L2 - CPU and RAM loaded at once */
     int cal = g_mem_threads[s->isa];
-    if (s->test == T_FPU && s->mode == M_MT && !strcmp(s->ws, "ram") && cal > 0 && cal < c->nw) c->nmem = cal;
+    if (s->test == T_FPU && s->mode == M_MT && !strcmp(s->ws, "ram")) c->nmem = cal > 0 && cal < c->nw ? cal : c->nw;
 
     if (s->test == T_MEM) {
         size_t tot = opt.mem_size ? parse_size(opt.mem_size, SI.mem_avail) : ram_total(M_MT);
@@ -348,7 +473,11 @@ static int plan_threads(step_ctx_t *c)
         if (c->ws < 16 * 4096) c->ws = 16 * 4096;
     } else {
         c->ws = resolve_ws(s->ws, s->mode, c->nmem ? c->nmem : c->nw);
-        if (c->nmem) c->ws_cpu = resolve_ws("l2", M_MT, c->nw);
+        if (s->test == T_FABRIC) {   /* the ring really used: RING_K chunks of whole 4 KiB pages */
+            size_t chunk = (c->ws / RING_K) & ~(size_t)4095;
+            c->ws = (chunk ? chunk : 4096) * RING_K;
+        }
+        if (c->nmem < c->nw) c->ws_cpu = resolve_ws("l2", M_MT, c->nw);
     }
 
     /* ST: by default visit every core once per step */
@@ -357,6 +486,26 @@ static int plan_threads(step_ctx_t *c)
     c->sub_dur = g_step_dur / 4 < 15 ? g_step_dur / 4 : 15;
     if (c->sub_dur < 1) c->sub_dur = 1;
     return 0;
+}
+
+int step_check(const step_t *s, char *why, size_t n)
+{
+    step_ctx_t *c = calloc(1, sizeof *c);
+    c->s = s;
+    int rc = plan_threads(c) ? STEP_NO_CPUS : STEP_OK;
+    /* Presets are sized to fit. Explicit working sets are per thread; Linux would
+     * overcommit and start swapping or killing processes. fpu/int keep a master
+     * copy next to the per-thread ones. */
+    if (!rc && s->test != T_MEM && parse_size(s->ws, SI.mem_avail) && SI.mem_avail) {
+        double need = (double)c->ws * (s->test == T_FABRIC ? c->nw : c->nw + 1);
+        if (need > 0.8 * (double)SI.mem_avail) {
+            rc = STEP_NO_RAM;
+            snprintf(why, n, "%s %s with working set %s x %d thread(s) needs %.1f GiB, only %.1f GiB of RAM is available",
+                     test_name[s->test], mode_name[s->mode], s->ws, c->nw, need / 1073741824.0, SI.mem_avail / 1073741824.0);
+        }
+    }
+    free(c);
+    return rc;
 }
 
 static void print_header(const step_ctx_t *c)
@@ -378,7 +527,7 @@ static void print_header(const step_ctx_t *c)
     }
     if (s->test == T_FABRIC && SI.ndom < 2)
         printf("       note: single L3 domain - testing core-to-core coherence, not a cross-die fabric\n");
-    if (c->nmem) {
+    if (c->nmem && c->nmem < c->nw) {
         char cb[32];
         fmt_size(c->ws_cpu, cb, sizeof cb);
         printf("       split: %d memory thread%s (ws %s each) + %d compute threads (ws=l2, %s each)\n", c->nmem,
@@ -387,12 +536,13 @@ static void print_header(const step_ctx_t *c)
 }
 
 /* Allocate and initialize workers. Returns the thread function, or NULL if
- * the golden reference could not be computed reproducibly. */
+ * the golden reference could not be computed reproducibly or on an abort. */
 static void *(*setup_workers(step_ctx_t *c))(void *)
 {
     const step_t *s = c->s;
     unsigned gen = atomic_load(&g_step_gen);
-    c->w = calloc((size_t)c->nw, sizeof(worker_t));
+    c->w = aligned_alloc(64, (size_t)c->nw * sizeof(worker_t));
+    memset(c->w, 0, (size_t)c->nw * sizeof(worker_t));
     for (int i = 0; i < c->nw; i++) {
         c->w[i].idx = i;
         c->w[i].isa = s->isa;
@@ -403,42 +553,41 @@ static void *(*setup_workers(step_ctx_t *c))(void *)
     if (s->test == T_FPU || s->test == T_INT) {
         double tg = now();
         int L = isa_lanes[s->isa];
-        int bad = kern_prepare(s->test, s->isa, c->ws / 8 / L * L, &c->kd);
-        if (c->nmem) bad |= kern_prepare(s->test, s->isa, c->ws_cpu / 8 / L * L, &c->kd2);
+        const char *bad = kern_prepare(c->r, s->test, s->isa, c->ws / 8 / L * L, &c->kd);
+        int split = c->nmem && c->nmem < c->nw;
+        if (split && !bad && !atomic_load(&g_abort)) bad = kern_prepare(c->r, s->test, s->isa, c->ws_cpu / 8 / L * L, &c->kd2);
         printf("       reference computed in %.1fs\n", now() - tg);
         if (bad) {
             atomic_fetch_add(&g_err_total, 1);
-            log_error("REF", -1, "REF  the C reference computed two different results for the same input - "
-                      "the system is unstable even under light load");
+            log_error("REF", -1, "REF  %s - the system is unstable even under light load", bad);
+            c->r->errors = 1;
             return NULL;
         }
         for (int i = 0; i < c->nw; i++) {
             worker_t *w = &c->w[i];
-            kdata_t *k = (c->nmem && i >= c->nmem) ? &c->kd2 : &c->kd;
-            w->is_mem = c->nmem && i < c->nmem;
+            kdata_t *k = (split && i >= c->nmem) ? &c->kd2 : &c->kd;
+            w->is_mem = i < c->nmem;
             w->master = k->master;
             w->init = k->init;
             w->golden = k->golden;
             w->n = k->n;
             w->steps = k->steps;
             w->mask = k->mask;
-            w->bytes_per_wu = w->steps * (size_t)L * 8;
             atomic_store(&w->want_cpu, s->mode == M_ST ? SI.phys[0] : c->order[i]);
         }
+        if (atomic_load(&g_abort)) return NULL;
         return s->test == T_FPU ? fpu_worker : int_worker;
     }
 
     if (s->test == T_FABRIC) {
-        size_t chunk = (c->ws / RING_K) & ~(size_t)4095;
-        if (chunk < 4096) chunk = 4096;
+        size_t chunk = c->ws / RING_K;
         c->rings = calloc((size_t)2 * c->np, sizeof(ring_t *));
         for (int i = 0; i < 2 * c->np; i++) {
             ring_t *r = c->rings[i] = aligned_alloc(64, sizeof(ring_t));
             memset(r, 0, sizeof *r);
             r->cw = chunk / 8;
             r->id = i;
-            r->data = big_alloc(chunk * RING_K);
-            memset(r->data, 0, chunk * RING_K);
+            r->data = big_alloc(chunk * RING_K);   /* first touched by the producer (NUMA-local) */
         }
         for (int p = 0; p < c->np; p++) {   /* a -> ring 2p -> b, b -> ring 2p+1 -> a */
             worker_t *a = &c->w[2 * p], *b = &c->w[2 * p + 1];
@@ -473,29 +622,103 @@ static void watchdog(step_ctx_t *c, worker_t *w, double t)
     struct timespec ts;
     double ct = clock_gettime(w->cpuclk, &ts) ? 0 : ts.tv_sec + ts.tv_nsec * 1e-9;
     double pct = 0;
-    if (w->peer && !clock_gettime(w->peer->cpuclk, &ts)) pct = ts.tv_sec + ts.tv_nsec * 1e-9;
+    if (w->peer && !w->peer->joined && !clock_gettime(w->peer->cpuclk, &ts)) pct = ts.tv_sec + ts.tv_nsec * 1e-9;
     if (p != w->last_progress) {
         w->last_progress = p;
         w->last_change = t;
         w->cpu_at_change = ct;
         w->peer_cpu_at_change = pct;
     } else if (!w->hung && ct - w->cpu_at_change > opt.watchdog &&
-               (!w->peer || pct - w->peer_cpu_at_change > opt.watchdog)) {
+               (!w->peer || w->peer->joined || pct - w->peer_cpu_at_change > opt.watchdog)) {
         w->hung = 1;
         c->r->hangs++;
         atomic_fetch_add(&g_err_cpu[w->cur_cpu], 1);
         atomic_fetch_add(&g_err_total, 1);
         log_error("HANG", w->cur_cpu, "HANG cpu %-3d: no progress for %.0fs of CPU time (%.0fs wall)", w->cur_cpu,
                   ct - w->cpu_at_change, t - w->last_change);
+        if (opt.stop_on_error) atomic_store(&g_stop, 1);
     }
 }
 
-static double rate_of(const step_ctx_t *c, uint64_t wu, uint64_t bytes, double dt)
+/* Start the step clock once every worker has prepared its buffers. Also takes
+ * the sensor baseline, so clocks and power cover this step only. */
+static double start_clock(step_ctx_t *c)
 {
+    double last = now();
+    for (;;) {
+        int n = 0;
+        double t = now();
+        int check = t - last >= 1;
+        if (check) last = t;
+        for (int i = 0; i < c->nw; i++) {
+            if (atomic_load(&c->w[i].ready)) { n++; continue; }
+            if (check) watchdog(c, &c->w[i], t);
+            n += c->w[i].hung;
+        }
+        if (emergency(c->r) || n == c->nw) break;
+        nap();
+    }
+    sample_t smp;
+    memset(&smp, 0, sizeof smp);
+    mon_sample(&smp, SI.cpus, SI.ncpu);
+    if (!atomic_load(&g_abort) && over_temperature(smp.tcpu)) {
+        c->r->tmax = smp.tcpu;
+        c->r->aborted = AB_TEMP;
+        atomic_store(&g_abort, 1);
+        smp.t = now() - g_run_t0;
+        smp.step = g_cur_step;
+        smp.rate = smp.mem_rate = NAN;
+        smp.errors = atomic_load(&g_err_total);
+        add_sample(&smp);
+    }
+    double t0 = now();
+    g_t0_step = t0;
+    c->r->t_start = t0 - g_run_t0;
+    if (!atomic_load(&g_abort)) atomic_store(&g_go, 1);   /* otherwise stop_workers() ends the wait */
+    return t0;
+}
+
+/* Stop and join. The watchdog keeps running: a thread stuck inside a kernel
+ * never sees g_stop and must not block the rest of the run. At a normal end the
+ * workers finish and verify what they have started. */
+static void stop_workers(step_ctx_t *c)
+{
+    if (c->r->aborted) atomic_store(&g_abort, 1);
+    emergency(c->r);
+    atomic_store(&g_stop, 1);
+    double last = now();
+    for (;;) {
+        int left = 0;
+        double t = now();
+        int check = t - last >= 1;
+        if (check) last = t;
+        for (int i = 0; i < c->nw; i++) {
+            worker_t *w = &c->w[i];
+            if (w->joined) continue;
+            if (w->hung) {
+                pthread_detach(w->th);
+                w->joined = 1;
+            } else if (!pthread_tryjoin_np(w->th, NULL)) {
+                w->joined = 1;
+            } else {
+                if (check) watchdog(c, w, t);
+                left++;
+            }
+        }
+        if (!left) return;
+        emergency(c->r);
+        nap();
+    }
+}
+
+/* Rate from the processed bytes; an fpu/int lane-step reads 8 bytes. */
+static double rate_of(const step_ctx_t *c, uint64_t bytes, double dt)
+{
+    double v = bytes / dt / 1e9;
     switch (c->s->test) {
-    case T_FPU: return wu * (double)WU_LANEFMA * 2 / dt / 1e9;                            /* GFLOP/s */
-    case T_INT: return wu * (double)(c->kd.steps * isa_lanes[c->s->isa] * INT_OPS) / dt / 1e9; /* Gop/s */
-    default: return bytes / dt / 1e9;                                                     /* GB/s */
+    case T_FPU: return v / 8 * 4;         /* GFLOP/s: 2 FMAs per lane-step */
+    case T_INT: return v / 8 * INT_OPS;   /* Gop/s */
+    default: return v;                    /* GB/s */
     }
 }
 
@@ -504,25 +727,32 @@ static void run_loop(step_ctx_t *c, double t0)
     const step_t *s = c->s;
     result_t *r = c->r;
     worker_t *w = c->w;
-    int cyc = 0;
+    int cyc = 0, pending = 0, sampled = 0;
     double next_cycle = t0 + c->cycle, last = t0;
-    uint64_t last_wu = 0, last_bytes = 0, last_mbytes = 0;
+    uint64_t last_bytes = 0, last_mbytes = 0;
     static int cpus[MAXCPU];
     sample_t smp;
-    memset(&smp, 0, sizeof smp);
-    mon_sample(&smp, cpus, 0);   /* baseline for the energy counters */
+    c->covered = 1;
 
     for (;;) {
         struct timespec ts = { 0, 100 * 1000 * 1000 };
         nanosleep(&ts, NULL);
         double t = now(), el = t - t0;
-        if (g_sigint) { r->aborted = 1; break; }
-        if (el >= g_step_dur || atomic_load(&g_stop)) break;
+        if (g_sigint) { r->aborted = AB_SIGNAL; break; }
+        int end = el >= g_step_dur || atomic_load(&g_stop);
         if (s->test == T_MEM) atomic_store(&g_mem_sub, (int)(el / c->sub_dur) % 4);
 
-        if (s->mode == M_ST && t >= next_cycle && c->cyc_n > 1) {   /* move to the next core / pair */
+        /* ST: move to the next core / pair, but only after the previous move took
+         * effect (workers migrate between work units), so that none is skipped */
+        if (pending && w[0].cur_cpu == w[0].want_cpu && (c->nw == 1 || w[1].cur_cpu == w[1].want_cpu)) {
+            pending = 0;
+            if (c->covered < c->cyc_n) c->covered++;
+        }
+        if (!end && s->mode == M_ST && t >= next_cycle && c->cyc_n > 1 && !pending) {
             cyc = (cyc + 1) % c->cyc_n;
+            pending = 1;
             next_cycle += c->cycle;
+            if (next_cycle < t + c->cycle / 2) next_cycle = t + c->cycle / 2;
             if (s->test == T_FABRIC) {
                 atomic_store(&w[0].want_cpu, c->pairs[cyc][0]);
                 atomic_store(&w[1].want_cpu, c->pairs[cyc][1]);
@@ -530,23 +760,23 @@ static void run_loop(step_ctx_t *c, double t0)
                 atomic_store(&w[0].want_cpu, SI.phys[cyc]);
             }
         }
-        if (t - last < 1.0) continue;
+        if (!end && t - last < 1.0) continue;
+        if (end && sampled && t - last < 0.5) break;   /* too short for another sample */
+        sampled = 1;
 
         /* once per second: counters, watchdog, sensors, status line */
-        uint64_t wu = 0, bytes = 0, err = 0, mbytes = 0;
+        uint64_t bytes = 0, err = 0, mbytes = 0;
         for (int i = 0; i < c->nw; i++) {
-            uint64_t wi = atomic_load(&w[i].wu);
-            wu += wi;
-            if (w[i].is_mem) mbytes += wi * w[i].bytes_per_wu;
-            bytes += atomic_load(&w[i].bytes);
+            uint64_t b = atomic_load(&w[i].bytes);
+            bytes += b;
+            if (w[i].is_mem) mbytes += b;
             err += atomic_load(&w[i].errors);
             cpus[i] = w[i].cur_cpu;
             watchdog(c, &w[i], t);
         }
         double dt = t - last;
-        double rate = rate_of(c, wu - last_wu, bytes - last_bytes, dt);
+        double rate = rate_of(c, bytes - last_bytes, dt);
         double mrate = (mbytes - last_mbytes) / dt / 1e9;
-        last_wu = wu;
         last_bytes = bytes;
         last_mbytes = mbytes;
         last = t;
@@ -565,7 +795,7 @@ static void run_loop(step_ctx_t *c, double t0)
 
         char extra[96] = "", pw[24] = "", dimm[24] = "", clk[24] = "";
         if (c->nmem) snprintf(extra, sizeof extra, "mem %.1f GB/s", mrate);
-        if (s->test == T_MEM) snprintf(extra, sizeof extra, "[%s]", mem_sub_name[atomic_load(&g_mem_sub)]);
+        if (s->test == T_MEM) snprintf(extra, sizeof extra, "[%s]", mem_sub_name[atomic_load(&w[0].cur_sub)]);
         if (s->mode == M_ST) {
             if (s->test == T_FABRIC) snprintf(extra, sizeof extra, "cpu %d<->%d", w[0].cur_cpu, w[1].cur_cpu);
             else snprintf(extra, sizeof extra, "cpu %d", w[0].cur_cpu);
@@ -573,15 +803,12 @@ static void run_loop(step_ctx_t *c, double t0)
         if (!isnan(smp.pkg_w)) snprintf(pw, sizeof pw, "%4.0f W  ", smp.pkg_w);
         if (!isnan(smp.tdimm)) snprintf(dimm, sizeof dimm, "DIMM %4.1fC  ", smp.tdimm);
         if (!isnan(smp.fav)) snprintf(clk, sizeof clk, "%5.2f GHz  ", smp.fav / 1000);
-        printf("%s  %4.0fs  %8.1f %-7s err %-4llu %s %5.1fC  %s%s%s%s%s", g_tty ? "\r\033[K" : "", el, rate, r->unit,
+        if (can_print()) printf("%s  %4.0fs  %8.1f %-7s err %-4llu %s %5.1fC  %s%s%s%s%s", g_tty ? "\r\033[K" : "", el, rate, r->unit,
                (unsigned long long)(err + r->hangs), mon_caps()->tcpu_label, smp.tcpu, dimm, clk, pw, extra,
                g_tty ? "" : "\n");
-        fflush(stdout);
-        if (!isnan(smp.tcpu) && smp.tcpu >= opt.max_temp) {
-            log_error("TEMP", -1, "temperature %.1fC >= limit %.1fC - aborting", smp.tcpu, opt.max_temp);
-            r->aborted = 2;
-            break;
-        }
+        if (can_print()) fflush(stdout);
+        if (over_temperature(smp.tcpu)) { r->aborted = AB_TEMP; break; }
+        if (end) break;
     }
 }
 
@@ -591,25 +818,33 @@ static void finish(step_ctx_t *c, double t0, uint64_t hw0)
     double tend = now();
     r->elapsed = tend - t0;
     r->t_end = tend - g_run_t0;
-    uint64_t bytes = 0, mbytes = 0;
+    uint64_t bytes = 0, mbytes = 0, checked = 0;
     for (int i = 0; i < c->nw; i++) {
         r->wu += c->w[i].wu;
         r->errors += c->w[i].errors;
-        bytes += c->w[i].bytes;
-        if (c->w[i].is_mem) mbytes += c->w[i].wu * c->w[i].bytes_per_wu;
+        uint64_t b = c->w[i].bytes;
+        bytes += b;
+        if (c->w[i].is_mem) mbytes += b;
+        checked += c->s->test == T_MEM ? c->w[i].checked : c->w[i].wu;
     }
     r->mem_rate = mbytes / r->elapsed / 1e9;
     r->errors += r->hangs;
     r->hw_errors = atomic_load(&g_hw_total) - hw0;
-    r->rate = rate_of(c, r->wu, bytes, r->elapsed);
+    r->rate = rate_of(c, bytes, r->elapsed);
 
-    const char *res = r->errors || r->hw_errors ? "FAIL" : r->aborted ? "ABORTED" : "PASS";
+    if (!checked && !r->aborted && !r->errors && !r->hw_errors) r->aborted = AB_NOTHING;   /* no result compared: that is not a PASS */
+
+    const char *res = step_result(r);
     const char *what = c->s->test == T_FABRIC ? "chunks verified" : c->s->test == T_MEM ? "passes" : "work units";
     printf("%s  => %s  %.1f %s avg, %llu %s, %llu error(s)", g_tty ? "\r\033[K" : "", res, r->rate, r->unit,
            (unsigned long long)r->wu, what, (unsigned long long)r->errors);
     if (r->hw_errors) printf(", %llu HW error event(s)", (unsigned long long)r->hw_errors);
     printf("\n");
     if (c->nmem) printf("     memory threads: %.1f GB/s avg\n", r->mem_rate);
+    if (r->aborted == AB_NOTHING) printf("     nothing was verified: the step is too short for this working set\n");
+    if (c->s->mode == M_ST && !r->aborted && c->covered && c->covered < c->cyc_n)
+        printf("     note: only %d of %d %s were tested in this step\n", c->covered, c->cyc_n,
+               c->s->test == T_FABRIC ? "core pairs" : "cores");
 }
 
 /* Free step memory - unless a worker hung: it may still touch its data. */
@@ -643,16 +878,23 @@ void run_step(int no, int total, const step_t *s, result_t *r)
     g_printed = 0;
     g_cur_step = no - 1;
     atomic_store(&g_stop, 0);
+    atomic_store(&g_go, 0);
+    atomic_store(&g_abort, 0);
     atomic_store(&g_mem_sub, 0);
     g_prio = opt.prio ? opt.prio : (s->mode == M_MT ? PRIO_LOW : PRIO_NORMAL);
 
-    if (plan_threads(c)) {
-        printf("\n[%2d/%d] %s: not enough CPUs, skipped\n", no, total, test_name[s->test]);
-        r->aborted = -1;
+    char why[200] = "not enough CPUs";
+    SI.mem_avail = mem_available();   /* may have changed during a long run */
+    int chk = step_check(s, why, sizeof why);
+    if (chk) {
+        printf("\n[%2d/%d] %s: %s, skipped\n", no, total, test_name[s->test], why);
+        r->aborted = chk == STEP_NO_CPUS ? AB_SKIPPED : AB_NOTHING;
+        r->t_start = r->t_end = now() - g_run_t0;
         free(c);
         g_cur_step = -1;
         return;
     }
+    plan_threads(c);
     r->nthreads = c->nw;
     r->nmem = c->nmem;
     r->ws_bytes = c->ws;
@@ -666,18 +908,14 @@ void run_step(int no, int total, const step_t *s, result_t *r)
     if (fn) {
         for (int i = 0; i < c->nw; i++) {
             c->w[i].last_change = t0;
-            pthread_create(&c->w[i].th, NULL, fn, &c->w[i]);
+            start_thread(&c->w[i].th, fn, &c->w[i]);
             pthread_getcpuclockid(c->w[i].th, &c->w[i].cpuclk);
         }
-        run_loop(c, t0);
-        atomic_store(&g_stop, 1);
-        for (int i = 0; i < c->nw; i++) {
-            if (c->w[i].hung) pthread_detach(c->w[i].th);   /* never wait for a hung thread */
-            else pthread_join(c->w[i].th, NULL);
-        }
-    } else {
-        r->errors = 1;
+        t0 = start_clock(c);
+        if (!atomic_load(&g_abort)) run_loop(c, t0);
+        stop_workers(c);
     }
+    mon_poll_errors();   /* events since the last check belong to this step */
     atomic_fetch_add(&g_step_gen, 1);   /* abandoned workers stop if they ever resume */
     finish(c, t0, hw0);
     cleanup(c);

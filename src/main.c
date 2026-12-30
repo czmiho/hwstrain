@@ -6,6 +6,7 @@
 
 #define _GNU_SOURCE
 #include "report.h"
+#include <errno.h>
 #include <getopt.h>
 #include <math.h>
 #include <stdio.h>
@@ -35,7 +36,7 @@ static void usage(void)
            "  --no-calibrate     skip memory calibration\n"
            "  --priority P       auto|normal|low|idle  (auto: MT steps nice 19, ST normal)\n\n"
            "Safety / errors:\n"
-           "  --max-temp C       abort above this CPU temperature (default 95)\n"
+           "  --max-temp C       abort at this CPU temperature (default 100)\n"
            "  --watchdog T       report a hang after T of thread CPU time without progress (default 10s)\n"
            "  --stop-on-error    abort on the first error\n"
            "  --inject N         fault injection: corrupt every N-th work unit of thread 0 (tests detection)\n\n"
@@ -78,6 +79,22 @@ static void chown_to_sudo_user(const char *path)
     if (u && g && geteuid() == 0 && chown(path, (uid_t)atoi(u), (gid_t)atoi(g))) { /* best effort */ }
 }
 
+/* Whole number >= 0; -1 = invalid. */
+static long parse_count(const char *s)
+{
+    char *e;
+    errno = 0;
+    long v = strtol(s, &e, 10);
+    return e == s || *e || errno || v < 0 || v > 1000000000 ? -1 : v;
+}
+
+static double parse_temp(const char *s)
+{
+    char *e;
+    double v = strtod(s, &e);
+    return e != s && !*e && v > 0 && v < 1000 ? v : -1;
+}
+
 static int parse_options(int argc, char **argv)
 {
     static struct option lo[] = {
@@ -87,21 +104,22 @@ static int parse_options(int argc, char **argv)
         {"csv", 1, 0, 'C'}, {"html", 1, 0, 'H'}, {"json", 1, 0, 'J'}, {"report-dir", 1, 0, 'R'}, {"note", 1, 0, 'O'},
         {"no-report", 0, 0, 'X'}, {"mem-size", 1, 0, 'Z'}, {"priority", 1, 0, 'P'}, {"mem-threads", 1, 0, 'M'},
         {"no-calibrate", 0, 0, 'N'}, {"help", 0, 0, 'h'}, {"version", 0, 0, 'V'}, {0, 0, 0, 0}};
-    int c;
-    while ((c = getopt_long(argc, argv, "hV", lo, NULL)) != -1) {
+    int c, li = 0;
+    while ((c = getopt_long(argc, argv, "hV", lo, &li)) != -1) {
+        double num = 0;   /* a numeric option leaves -1 here if its value is invalid */
         switch (c) {
         case 't': snprintf(opt.tests, sizeof opt.tests, "%s", optarg); break;
         case 'm': snprintf(opt.modes, sizeof opt.modes, "%s", optarg); break;
         case 'i': snprintf(opt.isas, sizeof opt.isas, "%s", optarg); break;
         case 'w': snprintf(opt.wss, sizeof opt.wss, "%s", optarg); break;
-        case 'd': opt.duration = parse_time(optarg); break;
-        case 'D': opt.step_duration = parse_time(optarg); break;
-        case 'c': opt.cycle = parse_time(optarg); break;
-        case 'n': opt.threads = atoi(optarg); break;
-        case 'T': opt.max_temp = atof(optarg); break;
-        case 'W': opt.watchdog = parse_time(optarg); break;
+        case 'd': opt.duration = num = parse_time(optarg); break;
+        case 'D': opt.step_duration = num = parse_time(optarg); break;
+        case 'c': opt.cycle = num = parse_time(optarg); break;
+        case 'n': num = opt.threads = (int)parse_count(optarg); break;
+        case 'T': opt.max_temp = num = parse_temp(optarg); break;
+        case 'W': opt.watchdog = num = parse_time(optarg); break;
         case 'S': opt.stop_on_error = 1; break;
-        case 'I': opt.inject = atol(optarg); break;
+        case 'I': num = opt.inject = parse_count(optarg); break;
         case 'C': opt.csv = optarg; break;
         case 'H': opt.html = optarg; break;
         case 'J': opt.json = optarg; break;
@@ -109,7 +127,7 @@ static int parse_options(int argc, char **argv)
         case 'O': opt.note = optarg; break;
         case 'X': opt.no_report = 1; break;
         case 'Z': opt.mem_size = optarg; break;
-        case 'M': opt.mem_threads = atoi(optarg); break;
+        case 'M': num = opt.mem_threads = (int)parse_count(optarg); break;
         case 'N': opt.no_calibrate = 1; break;
         case 'P':
             if (!strcmp(optarg, "auto")) opt.prio = PRIO_AUTO;
@@ -122,6 +140,7 @@ static int parse_options(int argc, char **argv)
         case 'h': usage(); exit(0);
         default: return -1;
         }
+        if (num < 0) { fprintf(stderr, "invalid --%s '%s'\n", lo[li].name, optarg); return -1; }
     }
     if (optind < argc) { fprintf(stderr, "unexpected argument '%s'\n", argv[optind]); return -1; }
     return 0;
@@ -130,9 +149,7 @@ static int parse_options(int argc, char **argv)
 static int valid_ws(const char *s)
 {
     if (!strcmp(s, "l1") || !strcmp(s, "l2") || !strcmp(s, "l3") || !strcmp(s, "ram")) return 1;
-    char *e;
-    double v = strtod(s, &e);
-    return e != s && v > 0 && (!*e || (strchr("kKmMgG", *e) && !e[1]));
+    return !strchr(s, '%') && parse_size(s, 0) > 0;
 }
 
 /* Cartesian product test x mode x ws x isa; mem is MT only and ignores ws. */
@@ -198,12 +215,11 @@ static void print_summary(const result_t *res, int done)
            "rate", "unit", "Tmax", "result");
     for (int i = 0; i < done; i++) {
         const result_t *r = &res[i];
-        if (r->aborted < 0) continue;
+        if (r->aborted == AB_SKIPPED) continue;
         char wsb[32];
         fmt_size(r->ws_bytes, wsb, sizeof wsb);
-        const char *v = r->errors || r->hw_errors ? "FAIL" : r->aborted ? "ABORTED" : "PASS";
         printf("%-3d %-6s %-3s %-6s %-5s %8s %4d %10.1f %7s %6.1f  %s", i + 1, test_name[r->s.test],
-               mode_name[r->s.mode], isa_name[r->s.isa], r->s.ws, wsb, r->nthreads, r->rate, r->unit, r->tmax, v);
+               mode_name[r->s.mode], isa_name[r->s.isa], r->s.ws, wsb, r->nthreads, r->rate, r->unit, r->tmax, step_result(r));
         if (r->errors) printf(" (%llu)", (unsigned long long)r->errors);
         if (r->hw_errors) printf(" (%llu HW)", (unsigned long long)r->hw_errors);
         printf("\n");
@@ -217,6 +233,11 @@ static void print_summary(const result_t *res, int done)
     }
 }
 
+static void report_failed(const char *path)
+{
+    fprintf(stderr, "report NOT saved completely: %s: %s\n", path, strerror(errno));
+}
+
 static void write_reports(report_t *rep, const char *stamp)
 {
     if (!opt.no_report || opt.html || opt.json) {
@@ -227,17 +248,17 @@ static void write_reports(report_t *rep, const char *stamp)
         const char *h = opt.html ? opt.html : opt.no_report ? NULL : hp;
         const char *j = opt.json ? opt.json : opt.no_report ? NULL : jp;
         if (h) {
-            if (write_html(h, rep)) perror(h);
+            if (write_html(h, rep)) report_failed(h);
             else { chown_to_sudo_user(h); printf("Report   : %s\n", h); }
         }
         if (j) {
-            if (write_json(j, rep)) perror(j);
+            if (write_json(j, rep)) report_failed(j);
             else { chown_to_sudo_user(j); printf("Data     : %s\n", j); }
         }
     }
     if (opt.csv) {
         if (write_csv(opt.csv, rep)) {
-            perror(opt.csv);
+            report_failed(opt.csv);
         } else {
             static const char *sfx[] = { "_summary.csv", "_timeseries.csv", "_errors.csv" };
             for (int i = 0; i < 3; i++) {
@@ -291,7 +312,16 @@ static int cmd_run(const char *cmdline)
     if (np == 0) { fprintf(stderr, "empty test plan (note: the mem test needs --mode mt)\n"); return 4; }
     g_step_dur = opt.step_duration > 0 ? opt.step_duration : opt.duration / np;
     if (g_step_dur < 1) g_step_dur = 1;
-    printf("\nPlan: %d steps x %.0fs = %.1f min total (Ctrl+C to stop)\n", np, g_step_dur, np * g_step_dur / 60);
+    static char runs[MAXSTEP];   /* steps this machine can run */
+    int nruns = 0;
+    for (int i = 0; i < np; i++) {
+        char why[200];
+        int chk = step_check(&plan[i], why, sizeof why);
+        if (chk == STEP_NO_RAM) { fprintf(stderr, "%s\n", why); return 4; }
+        nruns += runs[i] = chk == STEP_OK;
+    }
+    if (nruns && opt.step_duration <= 0) g_step_dur = opt.duration / nruns < 1 ? 1 : opt.duration / nruns;
+    printf("\nPlan: %d steps x %.0fs = %.1f min total (Ctrl+C to stop)\n", nruns, g_step_dur, nruns * g_step_dur / 60);
 
     signal(SIGINT, on_sigint);
     signal(SIGTERM, on_sigint);
@@ -301,23 +331,35 @@ static int cmd_run(const char *cmdline)
     strftime(started, sizeof started, "%Y-%m-%d %H:%M:%S", localtime(&wall));
     strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", localtime(&wall));
 
+    int aborted = 0;
     /* memory calibration for every ISA used by a split fpu/ram step */
-    for (int i = 0; i < np && !g_sigint; i++) {
+    for (int i = 0; i < np && !g_sigint && !aborted; i++) {
         int isa = plan[i].isa;
         if (plan[i].test != T_FPU || plan[i].mode != M_MT || strcmp(plan[i].ws, "ram") || g_mem_threads[isa]) continue;
         if (opt.mem_threads > 0) g_mem_threads[isa] = opt.mem_threads;
-        else if (!opt.no_calibrate) g_mem_threads[isa] = calibrate_mem(isa);
+        else if (!opt.no_calibrate && opt.threads != 1 && SI.ncpu > 1) {
+            int k = calibrate_mem(isa);
+            if (k < 0) aborted = AB_TEMP;
+            else g_mem_threads[isa] = k;
+            if (opt.stop_on_error && atomic_load(&g_err_total) + atomic_load(&g_hw_total)) break;
+        }
     }
 
     static result_t res[MAXSTEP];
-    int done = 0, aborted = g_sigint ? 1 : 0;
-    for (int i = 0; i < np && !g_sigint; i++) {
+    int done = 0, ran = 0, nothing = 0;
+    for (int i = 0; i < np && !g_sigint && !aborted; i++) {
+        if (opt.stop_on_error && atomic_load(&g_err_total) + atomic_load(&g_hw_total)) break;
+        if (opt.step_duration <= 0 && runs[i]) {   /* share the rest, so setup and calibration count into --duration */
+            g_step_dur = (g_run_t0 + opt.duration - now()) / nruns--;
+            if (g_step_dur < 1) g_step_dur = 1;
+        }
         run_step(i + 1, np, &plan[i], &res[i]);
         done = i + 1;
-        if (res[i].aborted > 0) { aborted = res[i].aborted; break; }
-        if (opt.stop_on_error && (res[i].errors || res[i].hw_errors)) break;
+        if (res[i].aborted != AB_SKIPPED) ran++;
+        if (res[i].aborted == AB_NOTHING) nothing++;
+        else if (res[i].aborted > 0) aborted = res[i].aborted;
     }
-    if (g_sigint && !aborted) aborted = 1;
+    if (g_sigint && !aborted) aborted = AB_SIGNAL;
     double total_s = now() - g_run_t0;
 
     print_summary(res, done);
@@ -332,12 +374,18 @@ static int cmd_run(const char *cmdline)
         rc = 2;
         snprintf(verdict, sizeof verdict, "FAIL - %llu hardware error event(s) reported by the kernel (MCE/EDAC)",
                  (unsigned long long)tot_hw);
-    } else if (aborted == 2) {
+    } else if (aborted == AB_TEMP) {
         rc = 3;
         snprintf(verdict, sizeof verdict, "INCOMPLETE - aborted at the temperature limit (%.0f C)", opt.max_temp);
-    } else if (aborted == 1) {
+    } else if (aborted == AB_SIGNAL) {
         rc = 130;
         snprintf(verdict, sizeof verdict, "INCOMPLETE - interrupted");
+    } else if (!ran) {
+        rc = 4;
+        snprintf(verdict, sizeof verdict, "INCOMPLETE - no step of the plan can run with the available CPUs");
+    } else if (nothing) {
+        rc = 4;
+        snprintf(verdict, sizeof verdict, "INCOMPLETE - %d step(s) verified nothing (too short or not enough free RAM)", nothing);
     } else {
         rc = 0;
         snprintf(verdict, sizeof verdict, "PASS");
@@ -361,6 +409,7 @@ static int cmd_run(const char *cmdline)
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
+    signal(SIGPIPE, SIG_IGN);   /* `hwstrain | less` and q: go on and write the report */
     char cmdline[1024] = "";
     for (int i = 0; i < argc; i++) {
         size_t l = strlen(cmdline);
@@ -392,9 +441,15 @@ int main(int argc, char **argv)
     } else if (!strcmp(cmd, "calibrate")) {
         print_info(&SI);
         signal(SIGINT, on_sigint);
-        for (int i = 0; i < ISA_N && !g_sigint; i++)
-            if (SI.isa_ok[i]) calibrate_mem(i);
-        rc = 0;
+        signal(SIGTERM, on_sigint);
+        g_run_t0 = now();
+        int hot = 0;
+        for (int i = 0; i < ISA_N && !g_sigint && !hot; i++)
+            if (SI.isa_ok[i]) {
+                hot = calibrate_mem(i) < 0;
+                if (opt.stop_on_error && atomic_load(&g_err_total) + atomic_load(&g_hw_total)) break;
+            }
+        rc = atomic_load(&g_err_total) ? 1 : atomic_load(&g_hw_total) ? 2 : hot ? 3 : g_sigint ? 130 : 0;
     } else if (!strcmp(cmd, "run")) {
         rc = cmd_run(cmdline);
     } else {

@@ -11,7 +11,7 @@
 ;
 ; Encoding note: the AVX2 variants must use VEX-encoded instructions only.
 ; EVEX forms such as `vpxorq ymm` assemble fine but need AVX-512VL and would
-; raise SIGILL on AVX2-only CPUs - hence the VXOR/VOR helpers below.
+; raise SIGILL on AVX2-only CPUs - hence the VXOR helper below.
 
 default rel
 
@@ -78,19 +78,12 @@ section .text
   %endif
 %endmacro
 
-; three-operand integer xor / or (VEX for ymm, EVEX only for zmm)
+; three-operand integer xor (VEX for ymm, EVEX only for zmm)
 %macro VXOR 3
   %if VB == 64
         vpxorq  %1, %2, %3
   %else
         vpxor   %1, %2, %3
-  %endif
-%endmacro
-%macro VOR 3
-  %if VB == 64
-        vporq   %1, %2, %3
-  %else
-        vpor    %1, %2, %3
   %endif
 %endmacro
 

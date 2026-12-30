@@ -41,6 +41,7 @@ typedef struct {
 
     /* caches: size of one instance and how many logical CPUs share it */
     size_t l1d, l2, l3;
+    size_t l3_total, l3_min;        /* sum and smallest of all L3 domains (X3D CPUs mix sizes) */
     int l2_share, l3_share, nl3;
 
     /* memory */
@@ -59,6 +60,7 @@ typedef struct {
 } sysinfo_t;
 
 void detect(sysinfo_t *si);
+uint64_t mem_available(void);     /* MemAvailable right now, bytes; 0 = unknown */
 void print_info(const sysinfo_t *si);
 void print_env_warnings(const sysinfo_t *si);
 

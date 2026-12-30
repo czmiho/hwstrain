@@ -58,7 +58,7 @@ static double last_pwr_t = -1;
 
 static int edac_n;
 static char edac_ce[16][300], edac_ue[16][300];
-static long last_ce, last_ue;
+static double last_ce[16], last_ue[16];   /* NAN until the first successful read */
 
 static int kmsg_fd = -1;
 
@@ -159,6 +159,9 @@ static void init_power(const sysinfo_t *si)
     for (int i = 0; i < 8; i++) {   /* top-level powercap zones = packages */
         snprintf(path, sizeof path, "/sys/class/powercap/intel-rapl:%d/energy_uj", i);
         if (isnan(read_num(path))) continue;
+        char zone[300], name[32];   /* "psys" (whole platform) already includes the package */
+        snprintf(zone, sizeof zone, "/sys/class/powercap/intel-rapl:%d/name", i);
+        if (read_str(zone, name, sizeof name) || strncmp(name, "package", 7)) continue;
         snprintf(rapl_path[nrapl], sizeof rapl_path[nrapl], "%s", path);
         snprintf(path, sizeof path, "/sys/class/powercap/intel-rapl:%d/max_energy_range_uj", i);
         rapl_max[nrapl] = read_num(path) / 1e6;
@@ -183,15 +186,15 @@ static void init_errors(void)
 {
     for (int i = 0; i < 16 && edac_n < 16; i++) {
         snprintf(edac_ce[edac_n], sizeof edac_ce[0], "/sys/devices/system/edac/mc/mc%d/ce_count", i);
-        if (access(edac_ce[edac_n], R_OK)) continue;
         snprintf(edac_ue[edac_n], sizeof edac_ue[0], "/sys/devices/system/edac/mc/mc%d/ue_count", i);
+        if (access(edac_ce[edac_n], R_OK) && access(edac_ue[edac_n], R_OK)) continue;
         edac_n++;
     }
     C.has_edac = edac_n > 0;
     C.n_edac = edac_n;
     for (int i = 0; i < edac_n; i++) {
-        last_ce += (long)read_num(edac_ce[i]);
-        last_ue += (long)read_num(edac_ue[i]);
+        last_ce[i] = read_num(edac_ce[i]);
+        last_ue[i] = read_num(edac_ue[i]);
     }
     /* open() already enforces dmesg_restrict; start reading at the end so
      * only messages logged during the run are considered */
@@ -242,6 +245,17 @@ static void report_hw(const char *msg)
     if (hw_cb) hw_cb(msg);
 }
 
+/* Messages that report an error. Merely matching "mce:" would also catch
+ * information such as "CPU supports 32 MCE banks" (logged on resume) or
+ * thermal throttling notices of older kernels. */
+static int is_hw_error(const char *m)
+{
+    static const char *const pat[] = { "hardware error", "hardware memory error", "machine check events",
+                                       "machine check exception", "machine check:", "memory failure" };
+    for (size_t i = 0; i < sizeof pat / sizeof pat[0]; i++) if (strcasestr(m, pat[i])) return 1;
+    return strstr(m, "EDAC") && (strstr(m, " CE ") || strstr(m, " UE "));
+}
+
 /* Each read() of /dev/kmsg returns one record: "prio,seq,usec,flags;text\n". */
 static void poll_kmsg(void)
 {
@@ -260,25 +274,29 @@ static void poll_kmsg(void)
         msg++;
         char *nl = strchr(msg, '\n');
         if (nl) *nl = 0;
-        if (strcasestr(msg, "mce:") || strcasestr(msg, "machine check") || strcasestr(msg, "hardware error") ||
-            (strcasestr(msg, "edac") && strcasestr(msg, "error")) || strcasestr(msg, "memory failure"))
-            report_hw(msg);
+        if (is_hw_error(msg)) report_hw(msg);
     }
+}
+
+/* Increase of one counter since its last successful read. */
+static long edac_new(const char *path, double *last)
+{
+    double v = read_num(path), d = v - *last;
+    if (isnan(v)) return 0;
+    *last = v;
+    return d > 0 ? (long)d : 0;
 }
 
 static void poll_edac(void)
 {
-    if (!edac_n) return;
     long ce = 0, ue = 0;
     for (int i = 0; i < edac_n; i++) {
-        ce += (long)read_num(edac_ce[i]);
-        ue += (long)read_num(edac_ue[i]);
+        ce += edac_new(edac_ce[i], &last_ce[i]);
+        ue += edac_new(edac_ue[i], &last_ue[i]);
     }
     char m[128];
-    if (ce > last_ce) { snprintf(m, sizeof m, "EDAC: %ld new corrected memory error(s) (ECC)", ce - last_ce); report_hw(m); }
-    if (ue > last_ue) { snprintf(m, sizeof m, "EDAC: %ld new UNCORRECTED memory error(s)", ue - last_ue); report_hw(m); }
-    last_ce = ce;
-    last_ue = ue;
+    if (ce) { snprintf(m, sizeof m, "EDAC: %ld new corrected memory error(s) (ECC)", ce); report_hw(m); }
+    if (ue) { snprintf(m, sizeof m, "EDAC: %ld new UNCORRECTED memory error(s)", ue); report_hw(m); }
 }
 
 static void sample_clocks(sample_t *s, const int *cpus, int n)
@@ -364,9 +382,25 @@ void mon_sample(sample_t *s, const int *cpus, int n)
     }
     sample_clocks(s, cpus, n);
     sample_power(s);
+    mon_poll_errors();
+    s->hw_errors = hw_count;
+}
+
+double mon_cpu_temp(void)
+{
+    double t = NAN;
+    for (int i = 0; i < nts; i++) {
+        if (ts[i].kind != K_CPU) continue;
+        double v = read_num(ts[i].path) / 1000.0;
+        if (!isnan(v) && (isnan(t) || v > t)) t = v;
+    }
+    return t;
+}
+
+void mon_poll_errors(void)
+{
     poll_kmsg();
     poll_edac();
-    s->hw_errors = hw_count;
 }
 
 void mon_close(void)

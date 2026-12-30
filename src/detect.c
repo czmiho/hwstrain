@@ -100,6 +100,7 @@ static void detect_topology(sysinfo_t *si)
     /* A core is identified by the first CPU of its thread_siblings_list,
      * an L3 domain by the first CPU of the L3's shared_cpu_list. */
     static int corekey[MAXCPU], domkey[MAXCPU], tmp[MAXCPU];
+    static char l3seen[MAXCPU];
     char path[256], buf[4096];
     for (int k = 0; k < si->ncpu; k++) {
         int cpu = si->cpus[k];
@@ -123,6 +124,12 @@ static void detect_topology(sysinfo_t *si)
             if (level == 3) {
                 if (!si->l3) { si->l3 = parse_cache_size(sz); si->l3_share = nsh; }
                 domkey[cpu] = nsh > 0 ? tmp[0] : 0;
+                if (!l3seen[domkey[cpu]]) {
+                    size_t v = parse_cache_size(sz);
+                    l3seen[domkey[cpu]] = 1;
+                    si->l3_total += v;
+                    if (!si->l3_min || v < si->l3_min) si->l3_min = v;
+                }
             }
         }
     }
@@ -159,6 +166,18 @@ static void detect_topology(sysinfo_t *si)
 
 /* ---------------------------------------------------------------- memory and NUMA */
 
+uint64_t mem_available(void)
+{
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (!f) return 0;
+    char line[256];
+    unsigned long long v, avail = 0;
+    while (fgets(line, sizeof line, f))
+        if (sscanf(line, "MemAvailable: %llu kB", &v) == 1) avail = v ? v * 1024 : 1;   /* 0 means unknown */
+    fclose(f);
+    return avail;
+}
+
 static void detect_memory(sysinfo_t *si)
 {
     FILE *f = fopen("/proc/meminfo", "r");
@@ -167,10 +186,10 @@ static void detect_memory(sysinfo_t *si)
         unsigned long long v;
         while (fgets(line, sizeof line, f)) {
             if (sscanf(line, "MemTotal: %llu kB", &v) == 1) si->mem_total = v * 1024;
-            if (sscanf(line, "MemAvailable: %llu kB", &v) == 1) si->mem_avail = v * 1024;
         }
         fclose(f);
     }
+    si->mem_avail = mem_available();
 
     static int tmp[MAXCPU];
     char path[256], buf[4096];
@@ -333,6 +352,11 @@ void print_info(const sysinfo_t *si)
     fmt_size(si->l3, c, sizeof c);
     printf("Cache    : L1d %s/core, L2 %s (shared by %d), L3 %s x%d (shared by %d)\n", a, b, si->l2_share, c, si->nl3,
            si->l3_share);
+    if (si->l3_total != si->l3 * (size_t)si->nl3) {
+        fmt_size(si->l3_total, a, sizeof a);
+        fmt_size(si->l3_min, b, sizeof b);
+        printf("           L3 sizes differ: %s in total, smallest %s\n", a, b);
+    }
     for (int d = 0; d < si->ndom; d++) {
         printf("  L3 dom %d: CPUs", d);
         for (int k = 0; k < si->ncpu; k++) if (si->dom_of[si->cpus[k]] == d) printf(" %d", si->cpus[k]);

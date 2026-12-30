@@ -45,12 +45,11 @@ static void jnum(FILE *f, double v, int prec)
     else fprintf(f, "%.*f", prec, v);
 }
 
-static const char *step_result(const result_t *r)
+/* Close a report file; -1 if anything could not be written (disk full). */
+static int close_file(FILE *f)
 {
-    if (r->aborted < 0) return "SKIPPED";
-    if (r->errors || r->hw_errors) return "FAIL";
-    if (r->aborted) return "ABORTED";
-    return "PASS";
+    int err = ferror(f);
+    return fclose(f) || err ? -1 : 0;
 }
 
 static void step_label(const step_t *s, char *o, size_t n)
@@ -78,9 +77,9 @@ static void fmt_dur(double s, char *o, size_t n)
 
 static const char *cn(double v, int prec)   /* CSV number; a missing value is an empty field */
 {
-    static char b[8][32];
+    static char b[16][32];   /* more slots than numbers in one fprintf() */
     static int k;
-    k = (k + 1) % 8;
+    k = (k + 1) % 16;
     if (isnan(v) || isinf(v)) b[k][0] = 0;
     else snprintf(b[k], sizeof b[k], "%.*f", prec, v);
     return b[k];
@@ -104,7 +103,7 @@ int write_csv(const char *prefix, const report_t *r)
                 cn(x->pcnt ? x->psum / x->pcnt : NAN, 1),
                 (unsigned long long)x->errors, (unsigned long long)x->hw_errors, step_result(x));
     }
-    fclose(f);
+    if (close_file(f)) return -1;
     snprintf(p, sizeof p, "%s_timeseries.csv", prefix);
     if (!(f = fopen(p, "w"))) return -1;
     fprintf(f, "t_s,step,t_cpu_c,t_ccd_max_c,t_dimm_max_c,freq_avg_mhz,freq_max_mhz,pkg_w,cores_w,rate,mem_gbps,errors,hw_errors\n");
@@ -114,7 +113,7 @@ int write_csv(const char *prefix, const report_t *r)
                 cn(s->tdimm, 1), cn(s->fav, 0), cn(s->fmax, 0), cn(s->pkg_w, 1), cn(s->core_w, 1), cn(s->rate, 2),
                 cn(s->mem_rate, 2), (unsigned long long)s->errors, (unsigned long long)s->hw_errors);
     }
-    fclose(f);
+    if (close_file(f)) return -1;
     snprintf(p, sizeof p, "%s_errors.csv", prefix);
     if (!(f = fopen(p, "w"))) return -1;
     fprintf(f, "t_s,step,kind,cpu,message\n");
@@ -124,8 +123,7 @@ int write_csv(const char *prefix, const report_t *r)
         for (const char *c = e->msg; *c; c++) { if (*c == '"') fputc('"', f); fputc(*c, f); }
         fprintf(f, "\"\n");
     }
-    fclose(f);
-    return 0;
+    return close_file(f);
 }
 
 /* ---------------------------------------------------------------- JSON */
@@ -151,8 +149,8 @@ int write_json(const char *path, const report_t *r)
             si->stepping, si->hypervisor ? "true" : "false");
     fprintf(f, "    \"logical_cpus\": %d, \"cores\": %d, \"l3_domains\": %d, \"smt\": %s, \"hybrid\": %s,\n", si->ncpu,
             si->ncores, si->ndom, si->smt_active ? "true" : "false", si->hybrid ? "true" : "false");
-    fprintf(f, "    \"cache\": {\"l1d\": %zu, \"l2\": %zu, \"l2_shared_by\": %d, \"l3\": %zu, \"l3_instances\": %d, \"l3_shared_by\": %d},\n",
-            si->l1d, si->l2, si->l2_share, si->l3, si->nl3, si->l3_share);
+    fprintf(f, "    \"cache\": {\"l1d\": %zu, \"l2\": %zu, \"l2_shared_by\": %d, \"l3\": %zu, \"l3_instances\": %d, \"l3_shared_by\": %d, \"l3_total\": %zu},\n",
+            si->l1d, si->l2, si->l2_share, si->l3, si->nl3, si->l3_share, si->l3_total);
     fprintf(f, "    \"isa\": {\"sse2\": %s, \"avx\": %s, \"fma3\": %s, \"avx2\": %s, \"avx512f\": %s, \"os_avx\": %s, \"os_avx512\": %s},\n",
             si->has_sse2 ? "true" : "false", si->has_avx ? "true" : "false", si->has_fma ? "true" : "false",
             si->has_avx2 ? "true" : "false", si->has_avx512f ? "true" : "false", si->os_avx ? "true" : "false",
@@ -232,8 +230,7 @@ int write_json(const char *path, const report_t *r)
         fprintf(f, ", %llu, %llu]", (unsigned long long)s->errors, (unsigned long long)s->hw_errors);
     }
     fprintf(f, "\n    ]\n  }\n}\n");
-    fclose(f);
-    return 0;
+    return close_file(f);
 }
 
 /* ---------------------------------------------------------------- HTML */
@@ -263,7 +260,7 @@ static const char *CSS =
     "th{color:var(--mut);font-weight:600;font-size:12px}td.r,th.r{text-align:right}"
     ".tag{display:inline-block;padding:1px 8px;border-radius:6px;font-weight:600;font-size:12px}"
     ".t-PASS{background:var(--pass-bg);color:var(--pass)}.t-FAIL{background:var(--fail-bg);color:var(--fail)}"
-    ".t-ABORTED,.t-SKIPPED{background:var(--warn-bg);color:var(--warn)}"
+    ".t-ABORTED,.t-SKIPPED,.t-INCOMPLETE{background:var(--warn-bg);color:var(--warn)}"
     ".scroll{overflow-x:auto}.chart{margin:4px 0 18px}.chart h3{font-size:13px;margin:0 0 2px;font-weight:600}"
     ".legend{display:flex;gap:14px;font-size:12px;color:var(--mut);margin-bottom:2px}"
     ".legend i{display:inline-block;width:12px;height:3px;border-radius:2px;margin-right:5px;vertical-align:middle}"
@@ -286,8 +283,9 @@ static double nice_step(double range)
 }
 
 /* Time chart: step bands (red when the step had errors), data series and
- * optionally error markers. pct_of_step plots the rate as % of the step average. */
-static void chart(FILE *f, const report_t *r, const char *title, const char *unit, const series_t *se, int ns,
+ * optionally error markers. pct_of_step plots the rate as % of the step average.
+ * Returns 0 if there is no data to draw. */
+static int chart(FILE *f, const report_t *r, const char *title, const char *unit, const series_t *se, int ns,
                   int show_events, int pct_of_step)
 {
     double ymin = INFINITY, ymax = -INFINITY;
@@ -297,7 +295,7 @@ static void chart(FILE *f, const report_t *r, const char *title, const char *uni
         for (int i = 0; i < r->nsmp; i++) {
             int st = r->smp[i].step;
             double v = NAN;
-            if (st >= 0 && st < r->ndone && r->res[st].rate > 0 && r->smp[i].rate > 0)
+            if (st >= 0 && st < r->ndone && r->res[st].rate > 0)
                 v = 100.0 * r->smp[i].rate / r->res[st].rate;
             norm[i] = v;
         }
@@ -311,12 +309,12 @@ static void chart(FILE *f, const report_t *r, const char *title, const char *uni
             if (v < ymin) ymin = v;
             if (v > ymax) ymax = v;
         }
-    if (!any) { free(norm); return; }
+    if (!any) { free(norm); return 0; }
     if (pct_of_step) { if (ymax < 110) ymax = 110; if (ymin > 80) ymin = 80; }
     double pad = (ymax - ymin) * 0.08;
     if (pad < 1) pad = 1;   /* constant series: keep a sensible scale */
     ymin -= pad; ymax += pad;
-    if (ymin < 0 && !pct_of_step) ymin = 0;
+    if (ymin < 0) ymin = 0;
     double st = nice_step(ymax - ymin);
     ymin = floor(ymin / st) * st;
     ymax = ceil(ymax / st) * st;
@@ -352,7 +350,8 @@ static void chart(FILE *f, const report_t *r, const char *title, const char *uni
             if (brk && open) { fputs("'/>", f); open = 0; }
             if (isnan(v)) continue;
             if (!open) {
-                fprintf(f, "<polyline fill='none' stroke='var(%s)' stroke-width='1.6' stroke-linejoin='round' points='", se[k].color);
+                fprintf(f, "<polyline fill='none' stroke='var(%s)' stroke-width='1.6' stroke-linejoin='round' stroke-linecap='round' points='", se[k].color);
+                fprintf(f, "%.1f,%.1f ", X(r->smp[i].t), Y(v));   /* doubled: a single sample shows as a dot */
                 open = 1;
             }
             fprintf(f, "%.1f,%.1f ", X(r->smp[i].t), Y(v));
@@ -387,6 +386,7 @@ static void chart(FILE *f, const report_t *r, const char *title, const char *uni
 #undef X
 #undef Y
     free(norm);
+    return 1;
 }
 
 int write_html(const char *path, const report_t *r)
@@ -482,18 +482,18 @@ int write_html(const char *path, const report_t *r)
     tsr[nt++] = (series_t){ r->mc->tcpu_label, "--s2", offsetof(sample_t, tcpu) };
     if (r->mc->n_tccd) tsr[nt++] = (series_t){ "CCD / core max", "--s3", offsetof(sample_t, tccd) };
     if (r->mc->n_tdimm) tsr[nt++] = (series_t){ "DIMM max", "--s4", offsetof(sample_t, tdimm) };
-    chart(f, r, "Temperature", "°", tsr, nt, 1, 0);
+    int ev = !chart(f, r, "Temperature", "°", tsr, nt, 1, 0);   /* error markers go to the first chart with data */
     series_t fs[2] = { { "average", "--s1", offsetof(sample_t, fav) }, { "max", "--s3", offsetof(sample_t, fmax) } };
-    chart(f, r, r->mc->has_msr ? "Effective frequency of loaded CPUs (MHz)" : "Frequency of loaded CPUs (MHz, cpufreq)", "", fs, 2, 0, 0);
+    if (chart(f, r, r->mc->has_msr ? "Effective frequency of loaded CPUs (MHz)" : "Frequency of loaded CPUs (MHz, cpufreq)", "", fs, 2, ev, 0)) ev = 0;
     if (r->mc->has_rapl || r->mc->has_core_energy) {
         series_t ps[2];
         int np = 0;
         if (r->mc->has_rapl) ps[np++] = (series_t){ "package", "--s2", offsetof(sample_t, pkg_w) };
         if (r->mc->has_core_energy) ps[np++] = (series_t){ "cores", "--s1", offsetof(sample_t, core_w) };
-        chart(f, r, "Power (W)", "", ps, np, 0, 0);
+        if (chart(f, r, "Power (W)", "", ps, np, ev, 0)) ev = 0;
     }
     series_t rs[1] = { { "throughput vs. step average", "--s4", offsetof(sample_t, rate) } };
-    chart(f, r, "Throughput, % of step average (drops = throttling or interference)", "%", rs, 1, 0, 1);
+    chart(f, r, "Throughput, % of step average (drops = throttling or interference)", "%", rs, 1, ev, 1);
     fputs("</section>\n", f);
 
     /* errors per CPU */
@@ -570,6 +570,11 @@ int write_html(const char *path, const report_t *r)
             si->ndom, si->smt_active ? "on" : "off", si->hybrid ? ", hybrid (P/E cores)" : "");
     fprintf(f, "<dt>Cache</dt><dd>L1d %s / core, L2 %s (shared by %d), L3 %s × %d (shared by %d)</dd>", a, b, si->l2_share,
             c, si->nl3, si->l3_share);
+    if (si->l3_total != si->l3 * (size_t)si->nl3) {
+        fmt_bytes(si->l3_total, a, sizeof a);
+        fmt_bytes(si->l3_min, b, sizeof b);
+        fprintf(f, "<dt></dt><dd>L3 sizes differ: %s in total, smallest %s</dd>", a, b);
+    }
     fprintf(f, "<dt>Instruction sets</dt><dd>SSE2 %s · AVX %s · FMA3 %s · AVX2 %s · AVX-512F %s (OS: AVX %s, AVX-512 %s)</dd>",
             si->has_sse2 ? "✓" : "✗", si->has_avx ? "✓" : "✗", si->has_fma ? "✓" : "✗", si->has_avx2 ? "✓" : "✗",
             si->has_avx512f ? "✓" : "✗", si->os_avx ? "✓" : "✗", si->os_avx512 ? "✓" : "✗");
@@ -600,6 +605,5 @@ int write_html(const char *path, const report_t *r)
     fputs("</div></section>\n", f);
     fprintf(f, "<footer>Generated by %s %s · computation results are verified bit-exactly against a reference</footer>"
                "</main></body></html>\n", PROG_NAME, PROG_VERSION);
-    fclose(f);
-    return 0;
+    return close_file(f);
 }

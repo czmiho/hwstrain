@@ -33,6 +33,8 @@ typedef struct {
 void mon_init(const sysinfo_t *si, void (*hw_cb)(const char *msg));
 const moncaps_t *mon_caps(void);
 void mon_sample(sample_t *s, const int *cpus, int n);
+double mon_cpu_temp(void);        /* hottest CPU sensor (Tctl / Package) or NAN */
+void mon_poll_errors(void);       /* only check for new hardware errors */
 void mon_close(void);
 
 #endif
